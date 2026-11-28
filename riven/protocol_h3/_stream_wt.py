@@ -62,7 +62,22 @@ class WebTransportStream:
         self.session_id = session_id
         self.protocol = protocol
         self._flags: int = 0
+        self._error_code:int = 0
         self.stream_data_buffer: bytearray | None = None
+        self._init_stream()
+
+    def _init_stream(self) -> None:
+        self.is_client_initiated = stream_is_client_initiated(self.stream_id)
+        self.is_unidirectional = stream_is_unidirectional(self.stream_id)
+
+        # non readable stream's reading is ended at start
+        if not self.can_read:
+            self.reading_closed = True
+        self.stream_data_buffer = bytearray()
+
+        # non writeable stream's writing is ended at start
+        if not self.can_write:
+            self.writing_closed = True
 
     def _get_flag(self, mask: int) -> bool:
         return bool(self._flags & mask)
@@ -101,6 +116,23 @@ class WebTransportStream:
             closed by default, depending on the stream's initiator.
         """
         return self.writing_closed and self.reading_closed
+
+    @property
+    def can_read(self) -> bool:
+        if not self.is_unidirectional:
+            return True
+
+        elif self.is_client_initiated:
+            return True
+
+        return False
+
+    @property
+    def can_write(self) -> bool:
+        if self.is_unidirectional and self.can_read:
+            return False
+
+        return True
 
     @property
     def is_unidirectional(self) -> bool:
