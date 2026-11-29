@@ -10,8 +10,8 @@
 - Added WebTransport over HTTP/3 session support, including extended CONNECT validation and handshake handling, WebTransport scopes, and configuration to enable or disable the feature.
 - Added CONNECT stream, session, RCP application, and teardown state tracking, with corresponding state checks in WebTransport event handlers and application send/receive paths.
 - Added Capsule Protocol support for WebTransport sessions, including parsing and validation of complete, incomplete, malformed, and trailing capsule data, plus `WT_CLOSE_SESSION` and flow-control capsules.
-- Added WebTransport bidirectional and unidirectional stream handling, with reader and writer APIs for reading, sending stream data and closing.
-- Added stream creation events, stream reset and stop-sending support, and `RESET_STREAM_AT`.
+- Added WebTransport bidirectional and unidirectional stream handling with receive and send callables, client stream creation events, server stream callable returns, and close/stop-receive state handling aligned with the latest RCP stream events.
+- Added stream reset and stop-sending support, and `RESET_STREAM_AT`.
 - Added WebTransport datagram handling and connection, session, and stream events, including server-initiated stream creation.
 - Updated RCP application lifecycle and exception handling for HTTP/3 streams and WebTransport sessions.
 - Restructured the HTTP/3 implementation into dedicated protocol, stream, session, capsule, and error modules. 

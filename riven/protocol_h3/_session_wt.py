@@ -27,6 +27,8 @@ from rcp import (
     WebTransportScope,
     WebtransportSendEvent,
     WebTransportSessionDisconnect,
+    WebTransportStreamReceiveCallable,
+    WebTransportStreamSendCallable,
     WebTransportUnidirectionalStreamEventType,
 )
 from rcp.http.events import Headers
@@ -215,7 +217,10 @@ class WebTransportSessionProtocol:
         self._stream_ids.discard(stream_id)
 
     @contextlib.contextmanager
-    def _get_or_create_wt_stream(self, stream_id: int) -> Generator[WebTransportStream, None, None]:
+    def _get_or_create_wt_stream(
+        self,
+        stream_id: int,
+    ) -> Generator[WebTransportStream, None, None]:
 
         stream = self._protocol._active_streams_sessions.get(stream_id)
 
@@ -394,8 +399,10 @@ class WebTransportSessionProtocol:
             if self.connect_stream_state != ConnectStreamState.CONNECT_STREAM_OPEN:
                 return self.disconnect_event
 
-    # FIXME: fix the return type for rcp send callable after webtransport stream callables are implemented
-    async def send(self, event: WebtransportSendEvent) -> None:
+    async def send(
+        self,
+        event: WebtransportSendEvent,
+    ) -> None | tuple[WebTransportStreamReceiveCallable, WebTransportStreamSendCallable]:
 
         if self.connect_stream_state != ConnectStreamState.CONNECT_STREAM_OPEN:
             raise exceptions.ClientDisconnected
@@ -495,7 +502,7 @@ class WebTransportSessionProtocol:
             )
 
             with self._get_or_create_wt_stream(stream_id=stream_id) as stream:
-                ...  # FIXME: return receive and send callables
+                return stream.receive, stream.send
 
         elif event["type"] == WebTransportBidirectionalStreamEventType.SERVER:
             if self.session_state != SessionState.SESSION_ACCEPTED:
@@ -510,8 +517,8 @@ class WebTransportSessionProtocol:
                 is_unidirectional=False,
             )
 
-            with self._get_or_create_wt_stream(stream_id=stream_id) as stream:  # noqa: F841
-                ...  # FIXME: return receive and send callables
+            with self._get_or_create_wt_stream(stream_id=stream_id) as stream:
+                return stream.receive, stream.send
 
         else:
             raise RuntimeError(f"RCP Violation - Unexpected {event['type']!r} event sent")

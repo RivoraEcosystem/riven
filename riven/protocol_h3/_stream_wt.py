@@ -1,21 +1,29 @@
 from __future__ import annotations
 
+import asyncio
+from collections import deque
 from typing import TYPE_CHECKING
 
 from aioquic.quic.connection import (
     stream_is_client_initiated,
     stream_is_unidirectional,
 )
-import asyncio
-from collections import deque
-
 from rcp import (
-    WebTransportStreamReceiveEvents,
-    WebTransportStreamSendingStopped,
+    WebTransportBidirectionalStreamEventType,
+    WebTransportClientBidirectionalStreamStarted,
+    WebTransportClientUnidirectionalStreamStarted,
     WebTransportDataEventType,
     WebTransportDataReceived,
-    WebTransportStreamTerminationEventType
+    WebTransportStreamReceiveEvents,
+    WebTransportStreamSendEvents,
+    WebTransportStreamSendingStopped,
+    WebTransportStreamTerminationEventType,
+    WebTransportUnidirectionalStreamEventType,
 )
+
+from riven.exceptions import exceptions
+
+from .error import encode_app_error
 
 if TYPE_CHECKING:
     from ._session_wt import WebTransportSessionProtocol
@@ -60,38 +68,43 @@ def can_reset_stream(stream_id: int) -> bool:
     """Return True if RESET_STREAM can be sent on the stream."""
     return not (stream_is_client_initiated(stream_id) and stream_is_unidirectional(stream_id))
 
+
 class WebTransportReceiverQueue:
     """An implementation for managing rcp webtransport stream receive events asynchronously"""
 
-    def __init__(self,stream:WebTransportStream):
+    def __init__(self, stream: WebTransportStream):
         self.stream = stream
         self.waiters: deque[asyncio.Future[None]] = deque()
-        self.sending_stopped_event:WebTransportStreamSendingStopped|None = None
+        self.sending_stopped_event: WebTransportStreamSendingStopped | None = None
+        self.receiving_ended_delivered = False
 
     async def get_event(self) -> WebTransportStreamReceiveEvents:
         """Wait for and return the next receive event."""
         while True:
-            # Disconnection is persistent and takes precedence over other events.
-            if self.stream.stream_disconnected:
-                return {
-                    'type': WebTransportStreamTerminationEventType.DISCONNECT,
-                    'error_code': self.stream.error_code,
-                }
-
             if self.sending_stopped_event is not None:
                 event = self.sending_stopped_event
                 self.sending_stopped_event = None
                 return event
 
             if self.stream.can_read and (
-                not self.stream._buffer_is_empty() or self.stream.receiving_stopped
+                not self.stream._buffer_is_empty()
+                or (self.stream.receiving_stopped and not self.receiving_ended_delivered)
             ):
+                self.receiving_ended_delivered = self.stream.receiving_stopped
                 event: WebTransportDataReceived = {
-                    'type': WebTransportDataEventType.RECEIVED,
-                    'data': self.stream._consume_buffer(),
-                    'receiving_ended': self.stream.receiving_stopped,
+                    "type": WebTransportDataEventType.RECEIVED,
+                    "data": self.stream._consume_buffer(),
+                    "receiving_ended": self.stream.receiving_stopped,
                 }
                 return event
+
+            # A cleanly ended receive direction may still have buffered data.
+            # Report disconnection only after that data has been drained.
+            if self.stream.stream_disconnected:
+                return {
+                    "type": WebTransportStreamTerminationEventType.DISCONNECT,
+                    "error_code": self.stream.error_code,
+                }
 
             waiter = asyncio.get_running_loop().create_future()
             self.waiters.append(waiter)
@@ -120,8 +133,8 @@ class WebTransportReceiverQueue:
 
     def set_sending_stopped(self) -> None:
         self.sending_stopped_event = {
-            'type': WebTransportStreamTerminationEventType.SENDING_STOPPED,
-            "error_code": self.stream.error_code
+            "type": WebTransportStreamTerminationEventType.SENDING_STOPPED,
+            "error_code": self.stream.error_code,
         }
         self.wake_all_waiters()
 
@@ -138,7 +151,7 @@ class WebTransportStream:
         self.session_id = session_id
         self.protocol = protocol
         self._flags: int = 0
-        self._error_code:int = 0
+        self._error_code: int = 0
         self.stream_data_buffer: bytearray | None = None
         self._queue = WebTransportReceiverQueue(stream=self)
         self._init_stream()
@@ -152,6 +165,21 @@ class WebTransportStream:
         # non readable stream's reading is ended at start
         if self.can_read:
             self.stream_data_buffer = bytearray()
+
+        if self.is_client_initiated:
+            if self.is_unidirectional:
+                event: WebTransportClientUnidirectionalStreamStarted = {
+                    "type": WebTransportUnidirectionalStreamEventType.CLIENT,
+                    "receiver": self.receive,
+                    "sender": self.send,
+                }
+            else:
+                event: WebTransportClientBidirectionalStreamStarted = {
+                    "type": WebTransportBidirectionalStreamEventType.CLIENT,
+                    "receiver": self.receive,
+                    "sender": self.send,
+                }
+            self.protocol._queue.put_nowait(event)
 
     def _get_flag(self, mask: int) -> bool:
         return bool(self._flags & mask)
@@ -258,7 +286,7 @@ class WebTransportStream:
     def stream_disconnected(self) -> bool:
         "set to true once both side of streams are closed"
         return self._get_flag(self._STREAM_DISCONNECTED)
-    
+
     @stream_disconnected.setter
     def stream_disconnected(self, value: bool) -> None:
         self._set_flag(self._STREAM_DISCONNECTED, value)
@@ -267,3 +295,41 @@ class WebTransportStream:
 
     async def receive(self) -> WebTransportStreamReceiveEvents:
         return await self._queue.get_event()
+
+    async def send(self, event: WebTransportStreamSendEvents) -> None:
+        event_type = event["type"]
+
+        if event_type == WebTransportDataEventType.SEND:
+            if not self.can_write or self.sending_stopped or self.stream_disconnected:
+                raise exceptions.ClientDisconnected("WebTransport stream send side is closed")
+
+            self.protocol.send_quic_stream_data(
+                stream_id=self.stream_id,
+                data=event["data"],
+                end_stream=event.get("sending_ended", False),
+            )
+            if event.get("sending_ended", False):
+                self.sending_stopped = True
+            return
+
+        if event_type == WebTransportStreamTerminationEventType.STOP_RECEIVE:
+            if self.can_read and not self.receiving_stopped and not self.stream_disconnected:
+                error_code = event.get("error_code", 0)
+                self.protocol.stop_stream(
+                    stream_id=self.stream_id,
+                    error_code=encode_app_error(error_code),
+                )
+                self.receiving_stopped = True
+            return
+
+        if event_type == WebTransportStreamTerminationEventType.CLOSE:
+            if not self.stream_disconnected:
+                self.protocol.terminate_wt_stream(
+                    stream_id=self.stream_id,
+                    error_code=event.get("error_code", 0),
+                )
+                self.sending_stopped = True
+                self.receiving_stopped = True
+            return
+
+        raise ValueError(f"Unsupported WebTransport stream send event: {event_type!r}")
