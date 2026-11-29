@@ -173,7 +173,7 @@ class WebTransportSessionProtocol:
             try:
                 with self._get_or_create_wt_stream(event.stream_id) as stream:
                     if event.stream_ended:
-                        stream.reading_closed = True
+                        stream.receiving_stopped = True
 
                     stream._feed_data(data=event.data)
                 return

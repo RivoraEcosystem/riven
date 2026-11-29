@@ -576,6 +576,15 @@ class RivenH3(QuicConnectionProtocol):
                 # Stream already closed/reset or unknown stream
                 return
 
+            if isinstance(stream, WebTransportStream):
+                stream._error_code = event.error_code
+                if isinstance(event, StreamReset):
+                    stream.receiving_stopped = True
+                else:
+                    stream.sending_stopped = True
+                    stream._queue.set_sending_stopped()
+                return
+
             if not isinstance(stream, HTTP3Stream):
                 raise exceptions.InvalidStream(stream, HTTP3Stream)
 
